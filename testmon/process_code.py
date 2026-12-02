@@ -128,6 +128,20 @@ def _next_lineno(nodes, i, end):
         return None
 
 
+def import_records(node):
+    """[(module, level, name, asname)] for one Import or ImportFrom node.
+
+    `import a.b` gives ("a.b", 0, None, None); `from .m import x as y` gives
+    ("m", 1, "x", "y"); `from m import *` gives ("m", 0, "*", None).
+    """
+    if isinstance(node, ast.Import):
+        return [(alias.name, 0, None, None) for alias in node.names]
+    return [
+        (node.module or "", node.level, alias.name, alias.asname)
+        for alias in node.names
+    ]
+
+
 def own_function(test_name):
     """The name of the test's function in its file: `Class.test` for
     `file.py::Class::test[param]`."""
@@ -149,6 +163,7 @@ class Module:
         self._blocks = None
         self._blocks_by_line = None
         self._same_name = {}
+        self.import_records = []
         self.mtime = mtime
         self._source_code = (
             None if source_code is None else textwrap.dedent(source_code)
@@ -173,6 +188,8 @@ class Module:
         if isinstance(node, ast.AST):
             if isinstance(node, ast.ClassDef):
                 scope = f"{scope}{node.name}."
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                self.import_records.extend(import_records(node))
             return self._dump_fields(node, end, scope)
         if isinstance(node, list):
             return ", ".join(
@@ -347,6 +364,14 @@ def match_fingerprint(module: Module, fingerprint):
     if set(fingerprint) - set(module.checksums):
         return False
     return True
+
+
+def root_fingerprint(module) -> [int]:
+    """Checksum of the module-level code: all that is outside of the functions."""
+    if module.ext != "py" or not module.blocks:
+        return []
+    # The block of the module body is appended last.
+    return [module.blocks[-1].crc]
 
 
 def create_fingerprint_source(source_code, lines, ext="py", function=None):
