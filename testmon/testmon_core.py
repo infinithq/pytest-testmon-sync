@@ -35,6 +35,7 @@ from testmon.common import (
 
 from testmon.process_code import (
     create_fingerprint,
+    own_function,
     methods_to_checksums,
     get_source_sha,
     Module,
@@ -451,11 +452,16 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
         test_executions_fingerprints = {}
         for context in nodes_files_lines:
             deps_n_outcomes: DepsNOutcomes = {"deps": []}
+            test_file = home_file(context)
 
             for filename, covered in nodes_files_lines[context].items():
                 if os.path.exists(os.path.join(self.rootdir, filename)):
                     module = self.source_tree.get_file(filename)
-                    fingerprint = create_fingerprint(module, covered)
+                    fingerprint = create_fingerprint(
+                        module,
+                        covered,
+                        own_function(context) if filename == test_file else None,
+                    )
                     deps_n_outcomes["deps"].append(
                         {
                             "filename": filename,

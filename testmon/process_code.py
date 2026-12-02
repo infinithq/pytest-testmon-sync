@@ -110,13 +110,28 @@ def bytes_to_string_and_fsha(byte_stream: bytes) -> Union[str, bytes]:
     return byte_string, hsh.hexdigest()
 
 
+FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _first_lineno(node):
+    """Where a statement starts: at its first decorator, if it has any."""
+    decorators = getattr(node, "decorator_list", None)
+    return decorators[0].lineno if decorators else node.lineno
+
+
 def _next_lineno(nodes, i, end):
     try:
-        return nodes[i + 1].lineno - 1
+        return _first_lineno(nodes[i + 1]) - 1
     except IndexError:
         return end
     except AttributeError:
         return None
+
+
+def own_function(test_name):
+    """The name of the test's function in its file: `Class.test` for
+    `file.py::Class::test[param]`."""
+    return test_name.partition("::")[2].split("[", 1)[0].replace("::", ".")
 
 
 class Module:
@@ -133,7 +148,7 @@ class Module:
         self.rootdir = rootdir
         self._blocks = None
         self._blocks_by_line = None
-        self.counter = 0
+        self._same_name = {}
         self.mtime = mtime
         self._source_code = (
             None if source_code is None else textwrap.dedent(source_code)
@@ -143,61 +158,61 @@ class Module:
         )
         self.ext = ext
 
-    def dump_and_block(self, node, end, name="unknown", into_block=False):
-        """Frame of this method is taken from ast.dump
-        Objective is to return a representation of python source code where
-        all of the bodies of functions are replaced with 'transformed_into_block'
-        string. The rest of the syntax tree is represented in the same way as
-        in ast.dump(tree, annotate_fields=False). Of course the bodies of functions
-        are not completely thrown away, they are transformed into Block() objects
-        and appended to self.blocks. More can be probably understood from
-        (at the time rather messy) test_process_code.py examples.
-        """
+    def dump_and_block(self, node, end, scope=""):
+        """The code as ast.dump(node, annotate_fields=False) shows it, minus functions.
 
+        A function becomes a Block of its own, appended to self._blocks: its decorators,
+        signature and body, the functions nested in it cut out again. The code around
+        keeps only "def name": it changes when a function is added, removed or renamed,
+        and not when a function itself changes. `scope` is the dotted path of the
+        enclosing classes and functions, `end` the last line the node can own. More can
+        be understood from the examples in test_process_code.py.
+        """
+        if isinstance(node, FUNCTIONS):
+            return self._function_block(node, end, scope)
         if isinstance(node, ast.AST):
-            class_name = node.__class__.__name__
-            fields = []
-            for field_name, field_value in ast.iter_fields(node):
-                transform_into_block = (
-                    class_name in ("AsyncFunctionDef", "FunctionDef", "Module")
-                ) and field_name == "body"
-                fields.append(
-                    (
-                        field_name,
-                        self.dump_and_block(
-                            field_value,
-                            end,
-                            name=getattr(node, "name", "unknown"),
-                            into_block=transform_into_block,
-                        ),
-                    )
-                )
-            return f"{class_name}({', '.join((field_value for field_name, field_value in fields))})"
+            if isinstance(node, ast.ClassDef):
+                scope = f"{scope}{node.name}."
+            return self._dump_fields(node, end, scope)
         if isinstance(node, list):
-            representations = []
-            for i, item in enumerate(node):
-                representations.append(
-                    self.dump_and_block(item, _next_lineno(node, i, end))
-                )
-            if into_block and node:
-                # Use last child's end_lineno only if end is not available (None)
-                if end is None:
-                    last_child = node[-1]
-                    block_end = getattr(last_child, "end_lineno", None)
-                else:
-                    block_end = end
-                self._blocks.append(
-                    Block(
-                        node[0].lineno,
-                        block_end,
-                        code=str(self.counter) + ":" + ", ".join(representations),
-                        name=name,
-                    )
-                )
-                self.counter += 1
-                return "transformed_into_block"
-            return ", ".join(representations)
+            return ", ".join(
+                self.dump_and_block(item, _next_lineno(node, i, end), scope)
+                for i, item in enumerate(node)
+            )
         return repr(node)
+
+    def _dump_fields(self, node, end, scope):
+        fields = (
+            self.dump_and_block(value, end, scope) for _, value in ast.iter_fields(node)
+        )
+        return f"{node.__class__.__name__}({', '.join(fields)})"
+
+    def _function_block(self, node, end, scope):
+        """Cut the function out; its lines are those of its body only.
+
+        The decorators and the signature run when the enclosing code does, so their
+        lines stay with it: a test that only imports the module does not get every
+        function.
+        """
+        name = scope + node.name
+        # Told apart by name, not by position: a function added above changes nothing
+        # here. The count separates identical functions of the same name, e.g. in the
+        # two branches of an `if`: a change of one must not hide behind the other.
+        count = self._same_name[name] = self._same_name.get(name, 0) + 1
+        code = self._dump_fields(node, end, f"{name}.")
+        if end is None:  # not known from the statement that follows
+            end = node.body[-1].end_lineno
+        self._blocks.append(
+            Block(_first_lineno(node.body[0]), end, f"{name}#{count}:{code}", name)
+        )
+        return f"def {node.name}"
+
+    def _module_block(self, tree, end):
+        code = self.dump_and_block(tree.body, end)
+        if tree.body:
+            self._blocks.append(
+                Block(_first_lineno(tree.body[0]), end, code, "<module>")
+            )
 
     @property
     def checksums(self):
@@ -211,7 +226,7 @@ class Module:
             if self.ext == "py":
                 try:
                     tree = ast.parse(self.source_code, filename="<unknown>")
-                    self.dump_and_block(tree, len(lines), name="<module>")
+                    self._module_block(tree, len(lines))
                 except SyntaxError:
                     # We can continue without blocks because no tests depending on this file will ever get executed,
                     # so no node depending on this checksum and mtime will ever be written to db.
@@ -222,18 +237,20 @@ class Module:
 
     @property
     def blocks_by_line(self):
-        """Blocks in the order of their start, and for each line the indexes of those containing it.
+        """Blocks in the order of their start, and the indexes of those containing a line
+        and of those with a name.
 
         Built once per module: a fingerprint then costs its covered lines, not all blocks
         of the file. Blocks nest only as deep as functions do, so the index stays small.
         """
         if self._blocks_by_line is None:
             blocks = sorted(self.blocks, key=lambda block: block.start)
-            by_line = {}
+            by_line, by_name = {}, {}
             for index, block in enumerate(blocks):
+                by_name.setdefault(block.name, []).append(index)
                 for line in range(block.start, block.end + 1):
                     by_line.setdefault(line, []).append(index)
-            self._blocks_by_line = blocks, by_line
+            self._blocks_by_line = blocks, by_line, by_name
         return self._blocks_by_line
 
     @property
@@ -332,15 +349,19 @@ def match_fingerprint(module: Module, fingerprint):
     return True
 
 
-def create_fingerprint_source(source_code, lines, ext="py"):
+def create_fingerprint_source(source_code, lines, ext="py", function=None):
     module = Module(source_code=source_code, ext=ext)
-    return create_fingerprint(module, lines)
+    return create_fingerprint(module, lines, function)
 
 
-def create_fingerprint(module, covered_lines) -> [int]:
-    """Checksums of the blocks which have a covered line, in the order of their start."""
-    blocks, by_line = module.blocks_by_line
-    hit = set()
+def create_fingerprint(module, covered_lines, function=None) -> [int]:
+    """Checksums of the blocks which have a covered line, in the order of their start.
+
+    And of `function`, the test's own, whether it ran or not: its decorators decide
+    that, and they are part of its block.
+    """
+    blocks, by_line, by_name = module.blocks_by_line
+    hit = set(by_name.get(function, ())) if function else set()
     for line in covered_lines:
         hit.update(by_line.get(line, ()))
     return [blocks[index].crc for index in sorted(hit)]

@@ -2018,7 +2018,128 @@ def test_git_shas_mocking_works(testdir, git_repo, mocker):
     assert len(read_source_sha_mock.mock_calls) == 2
 
 
+class TestFunctionBlocks:
+    """A change of a function's signature or decorators affects the tests that ran the function."""
+
+    LIB = """
+        import functools
+
+        def one(a=1):
+            return a
+
+        @functools.lru_cache(maxsize=1)
+        def two():
+            return 2
+    """
+    TEST_A = """
+        import lib
+
+        def test_one():
+            assert lib.one() == 1
+
+        def test_two():
+            assert lib.two() == 2
+    """
+
+    @pytest.mark.parametrize(
+        "old, new, outcomes",
+        [
+            ("a=1", "a=2", {"failed": 1}),
+            ("maxsize=1", "maxsize=2", {"passed": 1}),
+            ("@functools.lru_cache(maxsize=1)", "", {"passed": 1}),
+        ],
+    )
+    def test_only_the_tests_running_the_function(
+        self, local_remote, old, new, outcomes
+    ):
+        local_remote.makepyfile(lib=self.LIB, test_a=self.TEST_A)
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(passed=2)
+
+        assert old in self.LIB
+        changepyfile(local_remote.testdir, lib=self.LIB.replace(old, new))
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(
+            **outcomes, deselected=0 if local_remote.name == "xdist" else 1
+        )
+
+    def test_unskipped_test_runs(self, local_remote):
+        test_a = """
+            import pytest
+
+            @pytest.mark.skip
+            def test_add():
+                1/0
+
+            def test_2():
+                pass
+        """
+        local_remote.makepyfile(test_a=test_a)
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(passed=1, skipped=1)
+
+        changepyfile(
+            local_remote.testdir, test_a=test_a.replace("@pytest.mark.skip", "")
+        )
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(
+            failed=1, deselected=0 if local_remote.name == "xdist" else 1
+        )
+
+    def test_parametrize_gets_a_value(self, local_remote):
+        test_a = """
+            import pytest
+
+            @pytest.mark.parametrize("a", [1, 2])
+            def test_add(a):
+                assert a < 3
+
+            def test_2():
+                pass
+        """
+        local_remote.makepyfile(test_a=test_a)
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(passed=3)
+
+        changepyfile(local_remote.testdir, test_a=test_a.replace("[1, 2]", "[1, 2, 3]"))
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(
+            passed=2, failed=1, deselected=0 if local_remote.name == "xdist" else 1
+        )
+
+
 class TestPytestCollectionPhase:
+    @pytest.mark.xfail(
+        strict=True,
+        reason="test_helpers.py has fingerprints and no affected test of its own, "
+        "so it counts as a stable file and is not collected",
+    )
+    def test_first_test_in_a_file_other_tests_execute(self, testdir):
+        testdir.makepyfile(
+            test_helpers="""
+            def helper():
+                return 1
+        """,
+            test_a="""
+            from test_helpers import helper
+
+            def test_a():
+                assert helper() == 1
+        """,
+        )
+        testdir.runpytest_inprocess("--testmon").assert_outcomes(passed=1)
+
+        changepyfile(
+            testdir,
+            test_helpers="""
+            def helper():
+                return 1
+
+            def test_new():
+                assert False
+        """,
+        )
+        result = testdir.runpytest_inprocess("--testmon")
+        result.assert_outcomes(passed=1, failed=1)
+
     def test_sync_after_collectionerror(self, local_remote):
         local_remote.makepyfile(
             test_a="""
@@ -2888,6 +3009,10 @@ class TestPrioritization:
         result.assert_outcomes(passed=1)
 
 
+# The block of this function, whatever is around it in the file.
+TEST_1_PRINTS_1928 = Module("def test_1():\n    print(1928)\n").blocks[0].crc
+
+
 class TestPlusCov:
     @pytest.mark.skipif(
         "cov" not in os.environ.get("TOX_ENV_NAME", "cov"),
@@ -2910,7 +3035,7 @@ class TestPlusCov:
             checksums = blob_to_checksums(
                 td.db.con.execute("select checksums from fp").fetchone()["checksums"]
             )
-            assert create_fingerprint_source("print(1928)", {1})[0] in checksums
+            assert TEST_1_PRINTS_1928 in checksums
 
     @pytest.mark.skipif(
         "cov" not in os.environ.get("TOX_ENV_NAME", "cov"),
@@ -2944,7 +3069,7 @@ class TestPlusCov:
             checksums = blob_to_checksums(
                 td.db.con.execute("select checksums from fp").fetchone()["checksums"]
             )
-            assert create_fingerprint_source("print(1928)", {1})[0] in checksums
+            assert TEST_1_PRINTS_1928 in checksums
 
     @pytest.mark.skipif(
         "cov" not in os.environ.get("TOX_ENV_NAME", "cov"),
@@ -2975,7 +3100,7 @@ class TestPlusCov:
             checksums = blob_to_checksums(
                 td.db.con.execute("select checksums from fp").fetchone()["checksums"]
             )
-            assert create_fingerprint_source("print(1928)", {1})[0] in checksums
+            assert TEST_1_PRINTS_1928 in checksums
 
 
 class TestXdist(object):

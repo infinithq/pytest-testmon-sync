@@ -1,4 +1,5 @@
 #  -- coding:utf8 --
+import textwrap
 from pathlib import Path
 from subprocess import run
 
@@ -6,6 +7,7 @@ import pytest
 
 from testmon.process_code import (
     Module,
+    own_function,
     read_source_sha,
     match_fingerprint_source,
     create_fingerprint_source,
@@ -399,6 +401,162 @@ class TestReadSrc:
         source, fsha = get_source_sha(testdir.tmpdir.strpath, "print1250r.py")
         assert fsha == "e352deab2c4ee837f17e62ce1eadfeb898e76747"
         assert source is not None
+
+
+def changed_blocks(before, after):
+    """The names of the blocks of `before` that `after` no longer has."""
+    remaining = set(Module(after).checksums)
+    return sorted(
+        block.name for block in Module(before).blocks if block.crc not in remaining
+    )
+
+
+class TestFunctionBlocks:
+    """A function's block is its decorators, signature and body; the code around keeps its name."""
+
+    SOURCE = """\
+        import functools
+
+        def one(a=1):
+            return a
+
+        @functools.lru_cache(maxsize=1)
+        def two(b: int) -> int:
+            return b
+    """
+
+    @pytest.mark.parametrize(
+        "old, new, changed",
+        [
+            ("a=1", "a=2", ["one"]),
+            ("return a", "return a + 1", ["one"]),
+            ("maxsize=1", "maxsize=2", ["two"]),
+            ("@functools.lru_cache(maxsize=1)\n", "", ["two"]),
+            ("b: int", "b: float", ["two"]),
+            ("-> int", "-> float", ["two"]),
+            ("def two", "async def two", ["two"]),
+            ("import functools", "import functools, os", ["<module>"]),
+            ("def one", "def uno", ["<module>", "one"]),
+        ],
+    )
+    def test_what_a_change_touches(self, old, new, changed):
+        source = textwrap.dedent(self.SOURCE)
+        assert old in source
+        assert changed_blocks(source, source.replace(old, new)) == changed
+
+    @pytest.mark.parametrize(
+        "old, new",
+        [
+            ("def one", "def added():\n    pass\n\ndef one"),
+            ("def one(a=1):\n    return a\n\n", ""),
+        ],
+    )
+    def test_added_or_removed_function_leaves_the_others(self, old, new):
+        source = textwrap.dedent(self.SOURCE)
+        changed = changed_blocks(source, source.replace(old, new))
+        assert "<module>" in changed and "two" not in changed
+
+    def test_same_function_in_two_classes(self):
+        module = Module(
+            """\
+            class A:
+                def run(self):
+                    pass
+
+            class B:
+                def run(self):
+                    pass
+            """
+        )
+        assert [block.name for block in module.blocks] == ["A.run", "B.run", "<module>"]
+        assert len(set(module.checksums)) == 3
+
+    def test_same_function_twice(self):
+        source = """\
+            if True:
+                def run():
+                    return 1
+            else:
+                def run():
+                    return 1
+            """
+        assert len(set(Module(source).checksums)) == 3
+        fingerprint = create_fingerprint_source(source, {1, 2, 3})
+        changed_first = source.replace("return 1", "return 2", 1)
+        assert not match_fingerprint_source(changed_first, fingerprint)
+
+    def test_nested_function_is_its_own_block(self):
+        source = """\
+            def outer():
+                def inner(a=1):
+                    return a
+                return inner
+            """
+        assert changed_blocks(source, source.replace("a=1", "a=2")) == ["outer.inner"]
+
+    def test_decorator_line_is_outside_of_the_function_above(self):
+        module = Module(
+            """\
+            def one():
+                return 1
+
+            @decorator
+            def two():
+                return 2
+            """
+        )
+        assert sorted((block.start, block.end) for block in module.blocks) == [
+            (1, 6),
+            (2, 3),
+            (6, 6),
+        ]
+
+    def test_decorated_first_statement_is_in_the_module_block(self):
+        fingerprint = create_fingerprint_source(
+            """\
+            @decorator
+            def one():
+                return 1
+            """,
+            {1},
+        )
+        assert len(fingerprint) == 1
+
+    def test_own_function_is_in_the_fingerprint_unexecuted(self):
+        source = textwrap.dedent(
+            """\
+            import pytest
+
+            @pytest.mark.skip
+            def test_1():
+                pass
+
+            def test_2():
+                pass
+            """
+        )
+        assert "def test_2():\n    pass" in source
+        fingerprint = create_fingerprint_source(source, {1}, function="test_1")
+        assert len(fingerprint) == 2
+        assert not match_fingerprint_source(
+            source.replace("@pytest.mark.skip\n", ""), fingerprint
+        )
+        assert match_fingerprint_source(
+            source.replace("def test_2():\n    pass", "def test_2():\n    1 / 0"),
+            fingerprint,
+        )
+
+    @pytest.mark.parametrize(
+        "test_name, function",
+        [
+            ("test_a.py::test_1", "test_1"),
+            ("tests/test_a.py::TestA::test_1", "TestA.test_1"),
+            ("test_a.py::TestA::TestB::test_1[a::b[0]]", "TestA.TestB.test_1"),
+            ("test_a.py", ""),
+        ],
+    )
+    def test_own_function(self, test_name, function):
+        assert own_function(test_name) == function
 
 
 class TestCodeToBlocks:
