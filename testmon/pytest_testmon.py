@@ -221,6 +221,8 @@ def init_testmon_data(config: Config):
         system_packages=system_packages,
         mirror=config.getoption("tmnet_mirror"),
     )
+    testmon_data.test_file_patterns = config.getini("python_files")
+    testmon_data.tests_in_all_modules = bool(config.getoption("doctestmodules", False))
     testmon_data.determine_stable()
     config.testmon_data = testmon_data
 
@@ -263,6 +265,11 @@ def register_plugins(config, should_select, should_collect, cov_plugin):
                 ),
                 config.testmon_data,
                 running_as=get_running_as(config),
+                to_collect=(
+                    config.workerinput["testmon_selection"].get("to_collect", ())
+                    if get_running_as(config) == "worker"
+                    else config.testmon_data.to_collect
+                ),
             ),
             "TestmonCollect",
         )
@@ -382,11 +389,21 @@ def pytest_unconfigure(config):
 
 class TestmonCollect:
     def __init__(
-        self, testmon, testmon_data: TestmonData, running_as="single", cov_plugin=None
-    ):
+        self,
+        testmon,
+        testmon_data: TestmonData,
+        running_as="single",
+        cov_plugin=None,
+        to_collect=(),
+    ):  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self.testmon_data: TestmonData = testmon_data
         self.testmon: TestmonCollector = testmon
         self._running_as = running_as
+        # The changed files that the storage wants collected, and those that pytest did
+        # collect here. A worker reports them to the controller when it is done.
+        self._to_collect = set(to_collect)
+        self._offered = set()
+        self._collection_failed = False
 
         self.reports = defaultdict(lambda: {})
         self.raw_test_names = []
@@ -404,6 +421,15 @@ class TestmonCollect:
         except TypeError:  # 'Class' object is not iterable
             pass
 
+    def pytest_collectreport(self, report):
+        # The report of a module has the path of its file as node id. pytest_collect_file
+        # would not do: with a file named on the command line, pytest makes a collector
+        # for every file of the directory and collects only the one.
+        if report.failed:
+            self._collection_failed = True
+        elif report.nodeid in self._to_collect:
+            self._offered.add(report.nodeid)
+
     @pytest.hookimpl(tryfirst=True)
     def pytest_collection_modifyitems(self, session, config, items):  # pylint: disable=unused-argument
         should_sync = not session.testsfailed and self._running_as in (
@@ -411,7 +437,9 @@ class TestmonCollect:
             "controller",
         )
         if should_sync:
-            config.testmon_data.sync_db_fs_tests(retain=set(self.raw_test_names))
+            config.testmon_data.sync_db_fs_tests(
+                retain=set(self.raw_test_names), offered=self._offered
+            )
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_protocol(self, item, nextitem):  # pylint: disable=unused-argument
@@ -467,6 +495,15 @@ class TestmonCollect:
                 time.time() - self._sessionstarttime,
                 session.config.testmon_config.select,
             )
+        elif self._offered and not self._collection_failed:
+            session.config.workeroutput["testmon_collected"] = {
+                filename: [
+                    test_name
+                    for test_name in self.raw_test_names
+                    if home_file(test_name) == filename
+                ]
+                for filename in self._offered
+            }
         self.testmon.close()
 
 
@@ -494,6 +531,7 @@ class TestmonXdistSync:
                 "deselected_files": list(select.deselected_files),
                 "deselected_tests": list(select.deselected_tests),
                 "avg_durations": dict(select.avg_durations),
+                "to_collect": sorted(node.config.testmon_data.to_collect),
             }
         node.workerinput["testmon_exec_id"] = node.config.testmon_data.exec_id
         node.workerinput["testmon_selection"] = self._selection
@@ -502,6 +540,12 @@ class TestmonXdistSync:
         self.await_nodes += -1
         if self.await_nodes == 0 and self.sync:
             node.config.testmon_data.sync_db_fs_tests(retain=set(ids))
+
+    def pytest_testnodedown(self, node, error):  # pylint: disable=unused-argument
+        collected = getattr(node, "workeroutput", {}).get("testmon_collected")
+        if self.sync and collected:
+            collect = node.config.pluginmanager.get_plugin("TestmonCollect")
+            node.config.testmon_data.collected(collected, ran=collect.reports)
 
 
 def sort_items_by_duration(items, avg_durations) -> None:

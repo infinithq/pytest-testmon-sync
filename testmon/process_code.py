@@ -1,4 +1,5 @@
 import ast
+import os
 import textwrap
 import zlib
 from functools import lru_cache
@@ -163,6 +164,8 @@ class Module:
         self._blocks = None
         self._blocks_by_line = None
         self._same_name = {}
+        # pytest finds the hooks and fixtures of a conftest.py by their names.
+        self._names_stay = os.path.basename(filename or "") == "conftest.py"
         self.import_records = []
         self.mtime = mtime
         self._source_code = (
@@ -173,38 +176,55 @@ class Module:
         )
         self.ext = ext
 
-    def dump_and_block(self, node, end, scope=""):
+    def dump_and_block(self, node, end, scope="", named=False):
         """The code as ast.dump(node, annotate_fields=False) shows it, minus functions.
 
         A function becomes a Block of its own, appended to self._blocks: its decorators,
         signature and body, the functions nested in it cut out again. The code around
-        keeps only "def name": it changes when a function is added, removed or renamed,
-        and not when a function itself changes. `scope` is the dotted path of the
-        enclosing classes and functions, `end` the last line the node can own. More can
-        be understood from the examples in test_process_code.py.
+        keeps nothing of it: a function can be added or removed without a change there,
+        so only the tests that ran the function are affected. Where the mere name has
+        an effect, "def name" stays (see _name_stays). `scope` is the dotted path of the
+        enclosing classes and functions, `named` says that their methods are named,
+        `end` is the last line the node can own. More can be understood from the
+        examples in test_process_code.py.
         """
         if isinstance(node, FUNCTIONS):
-            return self._function_block(node, end, scope)
+            return self._function_block(node, end, scope, named)
         if isinstance(node, ast.AST):
             if isinstance(node, ast.ClassDef):
                 scope = f"{scope}{node.name}."
+                # A method can override an inherited one, or be inherited: by a class
+                # of another file, which no fingerprint of this one shows. Only the
+                # methods of a test class without bases are left to pytest to find.
+                named = bool(
+                    node.bases or node.keywords or not node.name.startswith("Test")
+                )
             elif isinstance(node, (ast.Import, ast.ImportFrom)):
                 self.import_records.extend(import_records(node))
-            return self._dump_fields(node, end, scope)
+            return self._dump_fields(node, end, scope, named)
         if isinstance(node, list):
-            return ", ".join(
-                self.dump_and_block(item, _next_lineno(node, i, end), scope)
+            items = (
+                self.dump_and_block(item, _next_lineno(node, i, end), scope, named)
                 for i, item in enumerate(node)
             )
+            return ", ".join(filter(None, items))  # a function may leave nothing
         return repr(node)
 
-    def _dump_fields(self, node, end, scope):
+    def _dump_fields(self, node, end, scope, named=False):
         fields = (
-            self.dump_and_block(value, end, scope) for _, value in ast.iter_fields(node)
+            self.dump_and_block(value, end, scope, named)
+            for _, value in ast.iter_fields(node)
         )
         return f"{node.__class__.__name__}({', '.join(fields)})"
 
-    def _function_block(self, node, end, scope):
+    def _name_stays(self, name, named):
+        """Whether a function is found by its name, without a line of code that names it:
+        a method (see `named`), a special method, a hook or a fixture of a conftest.py."""
+        return (
+            named or self._names_stay or (name.startswith("__") and name.endswith("__"))
+        )
+
+    def _function_block(self, node, end, scope, named):
         """Cut the function out; its lines are those of its body only.
 
         The decorators and the signature run when the enclosing code does, so their
@@ -222,7 +242,7 @@ class Module:
         self._blocks.append(
             Block(_first_lineno(node.body[0]), end, f"{name}#{count}:{code}", name)
         )
-        return f"def {node.name}"
+        return f"def {node.name}" if self._name_stays(node.name, named) else ""
 
     def _module_block(self, tree, end):
         code = self.dump_and_block(tree.body, end)

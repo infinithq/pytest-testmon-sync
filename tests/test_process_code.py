@@ -200,10 +200,6 @@ class TestCreateAndMatchFingerprintRoundtrip:
         )
 
     def test_method_name_unexecuted(self):
-        # TODO introduce a different level of "change" because
-        # a change in definition of method which hasn't been executed
-        # is much less relevant then other changes. match_fingerprint should
-        # return a ratio of match not just True/False
         fingerprint = create_fingerprint_source(
             """\
             def test_1(): # <
@@ -213,17 +209,14 @@ class TestCreateAndMatchFingerprintRoundtrip:
             """,
             {1, 2, 3},
         )
-        assert (
-            match_fingerprint_source(
-                """\
-                                                            def test_1():
-                                                                print(1)
-                                                            def test_changed():
-                                                                print(2)
-                                                    """,
-                fingerprint,
-            )
-            is False
+        assert match_fingerprint_source(
+            """\
+            def test_1():
+                print(1)
+            def test_changed():
+                print(2)
+            """,
+            fingerprint,
         )
 
     def test_doctest_same(self):
@@ -412,7 +405,8 @@ def changed_blocks(before, after):
 
 
 class TestFunctionBlocks:
-    """A function's block is its decorators, signature and body; the code around keeps its name."""
+    """A function's block is its decorators, signature and body; the code around keeps
+    nothing of it, or its name where the name alone has an effect."""
 
     SOURCE = """\
         import functools
@@ -436,7 +430,9 @@ class TestFunctionBlocks:
             ("-> int", "-> float", ["two"]),
             ("def two", "async def two", ["two"]),
             ("import functools", "import functools, os", ["<module>"]),
-            ("def one", "def uno", ["<module>", "one"]),
+            ("def one", "def uno", ["one"]),
+            ("def one", "def added():\n    pass\n\ndef one", []),
+            ("def one(a=1):\n    return a\n\n", "", ["one"]),
         ],
     )
     def test_what_a_change_touches(self, old, new, changed):
@@ -445,16 +441,34 @@ class TestFunctionBlocks:
         assert changed_blocks(source, source.replace(old, new)) == changed
 
     @pytest.mark.parametrize(
-        "old, new",
+        "source, filename, stays",
         [
-            ("def one", "def added():\n    pass\n\ndef one"),
-            ("def one(a=1):\n    return a\n\n", ""),
+            ("def one():\n    pass\n", "lib.py", False),
+            ("def pytest_runtest_setup():\n    pass\n", "tests/conftest.py", True),
+            ("class A:\n    def one(self):\n        pass\n", "lib.py", True),
+            ("class TestA:\n    def test_one(self):\n        pass\n", "t.py", False),
+            ("class TestA(B):\n    def test_one(self):\n        pass\n", "t.py", True),
+            (
+                "class A(metaclass=M):\n    def one(self):\n        pass\n",
+                "lib.py",
+                True,
+            ),
+            ("class A:\n    def __eq__(self, other):\n        pass\n", "lib.py", True),
+            ("def __getattr__(name):\n    pass\n", "lib.py", True),
+            (
+                "class A(B):\n    def one(self):\n        def inner():\n"
+                "            pass\n        return inner\n",
+                "lib.py",
+                True,
+            ),
         ],
     )
-    def test_added_or_removed_function_leaves_the_others(self, old, new):
-        source = textwrap.dedent(self.SOURCE)
-        changed = changed_blocks(source, source.replace(old, new))
-        assert "<module>" in changed and "two" not in changed
+    def test_where_the_name_stays(self, source, filename, stays):
+        """A method, unless of a test class without bases; a special method; a hook or
+        a fixture of a conftest.py."""
+        *functions, around = Module(source, filename=filename).blocks
+        assert ("def " in around.code) == stays
+        assert "def inner" not in "".join(block.code for block in [*functions, around])
 
     def test_same_function_in_two_classes(self):
         module = Module(
