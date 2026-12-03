@@ -2408,6 +2408,38 @@ class TestFunctionBlocks:
 
 
 class TestPytestCollectionPhase:
+    def test_affected_unittest_test_survives_a_run_that_only_collects(self, testdir):
+        """It was forgotten there, as a test that is gone, and its file skipped from then on."""
+        testdir.makepyfile(
+            lib="""
+            def f():
+                return 1
+        """,
+            test_a="""
+            import unittest
+            import lib
+
+            class T(unittest.TestCase):
+                def test_a(self):
+                    assert lib.f() == 1
+
+            def test_stable():
+                pass
+        """,
+        )
+        testdir.runpytest_inprocess("--testmon").assert_outcomes(passed=2)
+
+        changepyfile(
+            testdir,
+            lib="""
+            def f():
+                return 22
+        """,
+        )
+        testdir.runpytest_inprocess("--testmon", "--collect-only")
+        result = testdir.runpytest_inprocess("--testmon")
+        result.assert_outcomes(failed=1, deselected=1)
+
     def test_first_test_in_a_file_other_tests_execute(self, testdir):
         """It has fingerprints and no test of its own that could be affected."""
         testdir.makepyfile(

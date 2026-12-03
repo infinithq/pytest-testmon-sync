@@ -427,7 +427,14 @@ class TestmonCollect:
         # for every file of the directory and collects only the one.
         if report.failed:
             self._collection_failed = True
-        elif report.nodeid in self._to_collect:
+            return
+        # The tests that pytest_pycollect_makeitem does not see: a unittest.TestCase makes
+        # its test methods itself. Unknown here, an affected one was forgotten when the
+        # tests were synchronized, and lost if the run then ended before it ran.
+        self.raw_test_names.extend(
+            node.nodeid for node in report.result if isinstance(node, pytest.Item)
+        )
+        if report.nodeid in self._to_collect:
             self._offered.add(report.nodeid)
 
     @pytest.hookimpl(tryfirst=True)
