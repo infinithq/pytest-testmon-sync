@@ -622,7 +622,8 @@ class DB:  # pylint: disable=too-many-public-methods
     #
     def fetch_current_run_stats(self, exec_id):
         # forced: NULL for a test that did not run, 1 for one that ran although it was not
-        # affected. Both count as saved (or as what could be saved).
+        # affected. Both count as saved (or as what could be saved). The record that pytest
+        # collected a file (COLLECTED in testmon_core) is no test.
         run_all_tests, run_all_time, run_saved_tests, run_saved_time = self.con.execute(
             """
             SELECT
@@ -631,7 +632,7 @@ class DB:  # pylint: disable=too-many-public-methods
                 count(CASE WHEN forced IS NOT 0 THEN 1 END),
                 sum(CASE WHEN forced IS NOT 0 THEN duration END)
             FROM test
-            WHERE environment_id = ?
+            WHERE environment_id = ? AND name != '::<collected>'
             """,
             (exec_id,),
         ).fetchone()

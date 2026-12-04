@@ -7,7 +7,6 @@ import pytest
 
 from testmon.process_code import (
     Module,
-    own_function,
     read_source_sha,
     match_fingerprint_source,
     create_fingerprint_source,
@@ -483,7 +482,7 @@ class TestFunctionBlocks:
             """
         )
         assert [block.name for block in module.blocks] == ["A.run", "B.run", "<module>"]
-        assert len(set(module.checksums)) == 3
+        assert len({block.crc for block in module.blocks}) == 3
 
     def test_same_function_twice(self):
         source = """\
@@ -494,7 +493,7 @@ class TestFunctionBlocks:
                 def run():
                     return 1
             """
-        assert len(set(Module(source).checksums)) == 3
+        assert len({block.crc for block in Module(source).blocks}) == 3
         fingerprint = create_fingerprint_source(source, {1, 2, 3})
         changed_first = source.replace("return 1", "return 2", 1)
         assert not match_fingerprint_source(changed_first, fingerprint)
@@ -536,41 +535,46 @@ class TestFunctionBlocks:
         )
         assert len(fingerprint) == 1
 
-    def test_own_function_is_in_the_fingerprint_unexecuted(self):
+    @pytest.mark.parametrize(
+        "added, stays",
+        [
+            ("def helper():\n    pass\n", False),
+            ("def setup_function():\n    pass\n", True),
+            ("def setUpModule():\n    pass\n", True),
+            ("def pytest_generate_tests(metafunc):\n    pass\n", True),
+            ("@pytest.fixture\ndef value():\n    return 1\n", True),
+            ("@fixture(scope='module')\ndef value():\n    return 1\n", True),
+        ],
+    )
+    def test_name_stays_where_pytest_looks_it_up(self, added, stays):
+        source = "import pytest\n\ndef test_one():\n    pass\n"
+        changed = changed_blocks(source, source + "\n" + added)
+        assert ("<module>" in changed) == stays
+
+    def test_fixture_keeps_its_decorators_around_it(self):
         source = textwrap.dedent(
             """\
             import pytest
 
-            @pytest.mark.skip
-            def test_1():
-                pass
-
-            def test_2():
-                pass
+            @pytest.fixture
+            def value():
+                return 1
             """
         )
-        assert "def test_2():\n    pass" in source
-        fingerprint = create_fingerprint_source(source, {1}, function="test_1")
-        assert len(fingerprint) == 2
-        assert not match_fingerprint_source(
-            source.replace("@pytest.mark.skip\n", ""), fingerprint
+        changed = changed_blocks(
+            source, source.replace("@pytest.fixture", "@pytest.fixture(autouse=True)")
         )
-        assert match_fingerprint_source(
-            source.replace("def test_2():\n    pass", "def test_2():\n    1 / 0"),
-            fingerprint,
-        )
+        assert changed == ["<module>", "value"]
 
-    @pytest.mark.parametrize(
-        "test_name, function",
-        [
-            ("test_a.py::test_1", "test_1"),
-            ("tests/test_a.py::TestA::test_1", "TestA.test_1"),
-            ("test_a.py::TestA::TestB::test_1[a::b[0]]", "TestA.TestB.test_1"),
-            ("test_a.py", ""),
-        ],
-    )
-    def test_own_function(self, test_name, function):
-        assert own_function(test_name) == function
+    def test_file_checksum_changes_with_an_added_function(self):
+        source = "def test_one():\n    pass\n"
+        module = Module(source)
+        assert module.checksums[-1] == module.file_checksum
+        assert (
+            module.file_checksum
+            not in Module(source + "\ndef test_two():\n    pass\n").checksums
+        )
+        assert module.file_checksum in Module(source + "\n# a comment\n").checksums
 
 
 class TestCodeToBlocks:

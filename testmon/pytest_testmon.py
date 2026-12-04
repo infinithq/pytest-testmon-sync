@@ -23,6 +23,8 @@ from testmon.testmon_core import (
     eval_environment,
     TestmonData,
     home_file,
+    is_python_file,
+    own_line,
     TestmonException,
     get_test_execution_class_name,
     get_test_execution_module_name,
@@ -265,10 +267,10 @@ def register_plugins(config, should_select, should_collect, cov_plugin):
                 ),
                 config.testmon_data,
                 running_as=get_running_as(config),
-                to_collect=(
-                    config.workerinput["testmon_selection"].get("to_collect", ())
+                recorded=(
+                    config.workerinput["testmon_selection"].get("collected_files", ())
                     if get_running_as(config) == "worker"
-                    else config.testmon_data.to_collect
+                    else config.testmon_data.collected_files
                 ),
             ),
             "TestmonCollect",
@@ -394,14 +396,15 @@ class TestmonCollect:
         testmon_data: TestmonData,
         running_as="single",
         cov_plugin=None,
-        to_collect=(),
+        recorded=(),
     ):  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self.testmon_data: TestmonData = testmon_data
         self.testmon: TestmonCollector = testmon
         self._running_as = running_as
-        # The changed files that the storage wants collected, and those that pytest did
-        # collect here. A worker reports them to the controller when it is done.
-        self._to_collect = set(to_collect)
+        # The files whose version on disk pytest collected before (see COLLECTED in
+        # testmon_core), and the others that it collected here. A worker reports them to
+        # the controller when it is done.
+        self._recorded = set(recorded)
         self._offered = set()
         self._collection_failed = False
 
@@ -434,7 +437,12 @@ class TestmonCollect:
         self.raw_test_names.extend(
             node.nodeid for node in report.result if isinstance(node, pytest.Item)
         )
-        if report.nodeid in self._to_collect:
+        if (
+            "::" not in report.nodeid
+            and is_python_file(report.nodeid)
+            and not report.nodeid.startswith("../")
+            and report.nodeid not in self._recorded
+        ):
             self._offered.add(report.nodeid)
 
     @pytest.hookimpl(tryfirst=True)
@@ -450,7 +458,11 @@ class TestmonCollect:
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_protocol(self, item, nextitem):  # pylint: disable=unused-argument
-        self.testmon.start_testmon(item.nodeid, nextitem.nodeid if nextitem else None)
+        self.testmon.start_testmon(
+            item.nodeid,
+            nextitem.nodeid if nextitem else None,
+            own_line(item, str(item.config.rootpath)),
+        )
         result = yield
         if result.excinfo and issubclass(result.excinfo[0], BaseException):
             self.testmon.discard_current()
@@ -538,7 +550,7 @@ class TestmonXdistSync:
                 "deselected_files": list(select.deselected_files),
                 "deselected_tests": list(select.deselected_tests),
                 "avg_durations": dict(select.avg_durations),
-                "to_collect": sorted(node.config.testmon_data.to_collect),
+                "collected_files": sorted(node.config.testmon_data.collected_files),
             }
         node.workerinput["testmon_exec_id"] = node.config.testmon_data.exec_id
         node.workerinput["testmon_selection"] = self._selection

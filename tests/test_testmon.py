@@ -2386,6 +2386,115 @@ class TestFunctionBlocks:
         result = local_remote.runpytest_inprocess("--testmon")
         result.assert_outcomes(failed=1)
 
+    def test_added_test_runs_in_every_environment(self, local_remote):
+        """The storage may know the new version of the file from another environment."""
+        test_a = textwrap.dedent(self.TWO_TESTS)
+        local_remote.makepyfile(test_a=test_a)
+        for environment in ("a", "b"):
+            result = local_remote.runpytest_inprocess(
+                "--testmon", f"--testmon-env={environment}"
+            )
+            result.assert_outcomes(passed=2)
+
+        changepyfile(
+            local_remote.testdir,
+            test_a=test_a + "\ndef test_new():\n    assert False\n",
+        )
+        for environment in ("a", "b"):
+            result = local_remote.runpytest_inprocess(
+                "--testmon", f"--testmon-env={environment}"
+            )
+            result.assert_outcomes(
+                failed=1, deselected=0 if local_remote.name == "xdist" else 2
+            )
+
+    @pytest.mark.parametrize(
+        "added",
+        [
+            "def setup_function():\n    raise Exception\n",
+            "def setup_module():\n    raise Exception\n",
+            "import pytest\n\n@pytest.fixture(autouse=True)\ndef broken():\n"
+            "    raise Exception\n",
+        ],
+    )
+    def test_added_function_that_pytest_finds_by_name(self, local_remote, added):
+        test_a = "def test_one():\n    pass\n"
+        local_remote.makepyfile(test_a=test_a)
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(passed=1)
+
+        changepyfile(local_remote.testdir, test_a=added + "\n" + test_a)
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(errors=1)
+
+    def test_fixture_made_autouse(self, local_remote):
+        test_a = textwrap.dedent(
+            """
+            import pytest
+
+            @pytest.fixture
+            def broken():
+                raise Exception
+
+            def test_one():
+                pass
+            """
+        )
+        local_remote.makepyfile(test_a=test_a)
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(passed=1)
+
+        changepyfile(
+            local_remote.testdir,
+            test_a=test_a.replace("@pytest.fixture", "@pytest.fixture(autouse=True)"),
+        )
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(errors=1)
+
+    @pytest.mark.parametrize("base_file", [False, True])
+    def test_unskipped_inherited_test_runs(self, local_remote, base_file):
+        """The test's node id names the class it is collected in, not the one defining it."""
+        base = textwrap.dedent(
+            """
+            import pytest
+
+            class BaseChecks:
+                @pytest.mark.skip
+                def test_ready(self):
+                    assert False
+            """
+        )
+        test_a = textwrap.dedent(
+            """
+            class TestChecks(BaseChecks):
+                pass
+
+            def test_other():
+                pass
+            """
+        )
+        if base_file:
+            local_remote.makepyfile(
+                base=base, test_a="from base import BaseChecks\n" + test_a
+            )
+        else:
+            local_remote.makepyfile(test_a=base + test_a)
+        local_remote.runpytest_inprocess("--testmon").assert_outcomes(
+            passed=1, skipped=1
+        )
+
+        if base_file:
+            changepyfile(
+                local_remote.testdir, base=base.replace("    @pytest.mark.skip\n", "")
+            )
+        else:
+            changepyfile(
+                local_remote.testdir,
+                test_a=(base + test_a).replace("    @pytest.mark.skip\n", ""),
+            )
+        result = local_remote.runpytest_inprocess("--testmon")
+        result.assert_outcomes(
+            failed=1, deselected=0 if local_remote.name == "xdist" else 1
+        )
+
     def test_parametrize_gets_a_value(self, local_remote):
         test_a = """
             import pytest
@@ -3361,9 +3470,11 @@ class TestPlusCov:
         )
         with CoreTestmonData("") as td:
             result.stdout.fnmatch_lines(["*test_a.py       4      0   100%*"])
-            checksums = blob_to_checksums(
-                td.db.con.execute("select checksums from fp").fetchone()["checksums"]
-            )
+            checksums = [
+                checksum
+                for (blob,) in td.db.con.execute("select checksums from fp")
+                for checksum in blob_to_checksums(blob)
+            ]
             assert TEST_1_PRINTS_1928 in checksums
 
     @pytest.mark.skipif(
@@ -3395,9 +3506,11 @@ class TestPlusCov:
         result.stdout.no_fnmatch_line("test_a.py **")
         result.stdout.fnmatch_lines(["TOTAL           1      0   100%"])
         with CoreTestmonData("") as td:
-            checksums = blob_to_checksums(
-                td.db.con.execute("select checksums from fp").fetchone()["checksums"]
-            )
+            checksums = [
+                checksum
+                for (blob,) in td.db.con.execute("select checksums from fp")
+                for checksum in blob_to_checksums(blob)
+            ]
             assert TEST_1_PRINTS_1928 in checksums
 
     @pytest.mark.skipif(
@@ -3426,9 +3539,11 @@ class TestPlusCov:
         result.stdout.fnmatch_lines(["TOTAL                 0      0   100%*"])
 
         with CoreTestmonData("") as td:
-            checksums = blob_to_checksums(
-                td.db.con.execute("select checksums from fp").fetchone()["checksums"]
-            )
+            checksums = [
+                checksum
+                for (blob,) in td.db.con.execute("select checksums from fp")
+                for checksum in blob_to_checksums(blob)
+            ]
             assert TEST_1_PRINTS_1928 in checksums
 
 
@@ -3551,19 +3666,19 @@ class TestForcedFlag(object):
         with CoreTestmonData("") as testmon_data:
             assert (
                 testmon_data.db.con.execute(
-                    "SELECT count(*) FROM test WHERE forced IS NULL"
+                    "SELECT count(*) FROM test WHERE forced IS NULL AND name != '::<collected>'"
                 ).fetchone()[0]
                 == 1
             )
             assert (
                 testmon_data.db.con.execute(
-                    "SELECT count(*) FROM test WHERE forced == 0"
+                    "SELECT count(*) FROM test WHERE forced == 0 AND name != '::<collected>'"
                 ).fetchone()[0]
                 == 1
             )
             assert (
                 testmon_data.db.con.execute(
-                    "SELECT count(*) FROM test WHERE forced == 1"
+                    "SELECT count(*) FROM test WHERE forced == 1 AND name != '::<collected>'"
                 ).fetchone()[0]
                 == 0
             )

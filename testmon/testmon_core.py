@@ -1,5 +1,7 @@
+import dis
 import gzip
 import hashlib
+import inspect
 import os
 import random
 import sys
@@ -36,7 +38,6 @@ from testmon.common import (
 
 from testmon.process_code import (
     create_fingerprint,
-    own_function,
     methods_to_checksums,
     get_source_sha,
     root_fingerprint,
@@ -85,23 +86,42 @@ def is_python_file(file_path):
     return file_path[-3:] == ".py"
 
 
-# A changed file is skipped at collection when none of the tests known there is affected.
-# A test added by the change is not known. So the file gets a record that pytest has to
-# collect it: a test without a result, under a name that no test has. It is stored like
-# any test, which every storage can do, and deleted by a run that collected the file. The
-# name has the version of the file, because testmon.net keeps one list of tests for the
-# checkouts of all branches: a run acts only on the records of the versions it has.
-TO_COLLECT = "<to collect "
+# A file is skipped at collection when none of the tests known there is affected, so a
+# test that a change added would not be found. So pytest's collection of a file is recorded
+# like a test, `<file>::<collected>`, with one fingerprint: the checksum of the whole file
+# (Module.file_checksum). Any change of the file's code affects the record, and the file
+# is collected, also in another environment or by another run than the one that judged
+# the change. The run that collects the file records the version it collected.
+COLLECTED = "::<collected>"
 
 
-def to_collect_name(filename, fsha):
-    return f"{filename}::{TO_COLLECT}{fsha[:12]}>"
+def collected_record(filename):
+    return filename + COLLECTED
 
 
-def file_to_collect(test_name):
-    """The file, if the name is a record of a file to collect; else None."""
-    filename, _, name = test_name.partition("::")
-    return filename if name.startswith(TO_COLLECT) else None
+def collected_file(test_name):
+    """The file, if the name is the record of its collection; else None."""
+    return test_name[: -len(COLLECTED)] if test_name.endswith(COLLECTED) else None
+
+
+def own_line(item, rootdir):
+    """(file, line) in the body of the test's own function, or None.
+
+    A test depends on its function's block also when the body does not run (a skip
+    marker). The function is found from the item, not from the node id: it may be defined
+    in a base class, also in another file.
+    """
+    try:
+        function = item.obj
+        function = inspect.unwrap(getattr(function, "__func__", function))
+        code = function.__code__
+    except Exception:  # pylint: disable=broad-except
+        return None  # not a Python function: a doctest, an item of a plugin
+    lines = [line for _, line in dis.findlinestarts(code) if line]
+    filename = cached_relpath(code.co_filename, rootdir)
+    if not lines or filename.startswith("../") or not is_python_file(filename):
+        return None
+    return filename, max(lines)
 
 
 class TestmonException(Exception):
@@ -323,6 +343,7 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
         # What pytest looks for tests in: its python_files, or every module (doctests).
         self.test_file_patterns = ("test_*.py", "*_test.py")
         self.tests_in_all_modules = False
+        self.collected_files = set()  # whose version on disk pytest collected before
         self.to_collect = set()  # the files that must not be skipped at collection
 
     @classmethod
@@ -492,16 +513,11 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
         nodes_imports = nodes_imports or {}
         for context in nodes_files_lines:
             deps_n_outcomes: DepsNOutcomes = {"deps": []}
-            test_file = home_file(context)
 
             for filename, covered in nodes_files_lines[context].items():
                 if os.path.exists(os.path.join(self.rootdir, filename)):
                     module = self.source_tree.get_file(filename)
-                    fingerprint = create_fingerprint(
-                        module,
-                        covered,
-                        own_function(context) if filename == test_file else None,
-                    )
+                    fingerprint = create_fingerprint(module, covered)
                     deps_n_outcomes["deps"].append(
                         {
                             "filename": filename,
@@ -560,65 +576,66 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
     def sync_db_fs_tests(self, retain, offered=()):
         """Bring the tests of the storage in line with what pytest collected.
 
-        retain: the tests pytest found. offered: the files of to_collect that it collected
-        in this process; under xdist the workers collect, see `collected`.
+        retain: the tests pytest found. offered: the files it collected in this process
+        whose version has no record yet; under xdist the workers collect, see `collected`.
         """
         collected = retain.union(set(self.stable_test_names))
         stored = set(self.all_tests)
-        records = {test_name for test_name in stored if file_to_collect(test_name)}
+        records = {test_name for test_name in stored if collected_file(test_name)}
         known = stored - records
         test_execution_file_fps = not_run_yet(collected - known)
         if test_execution_file_fps:
             self.save_test_execution_file_fps(test_execution_file_fps)
         self.transports.insert_tests_unknown_to_mirrors(collected | known, not_run_yet)
+        self.record_collected(offered)
 
         self.transports.delete_test_executions(
             self._tests_to_forget(retain, collected, known)
-            + self._records_to_forget(records, offered)
+            + [
+                record
+                for record in records
+                if not os.path.exists(
+                    os.path.join(self.rootdir, collected_file(record))
+                )
+            ]
         )
-        self.to_collect.difference_update(offered)
 
     def collected(self, tests_of_files, ran):
-        """Under xdist: a worker collected these files of to_collect and found these tests.
+        """Under xdist: a worker collected these files and found these tests.
 
         tests_of_files: {filename: test names}, before any deselection. ran: the tests
         with a result of this run. The others get a record if they have none, so they
         are known when the file is skipped again.
         """
-        tests_of_files = {
-            filename: test_names
-            for filename, test_names in tests_of_files.items()
-            if filename in self.to_collect
-        }
-        if not tests_of_files:
-            return
-        stored = set(self.all_tests)
-        found = set().union(*tests_of_files.values())
-        test_execution_file_fps = not_run_yet(found - stored - set(ran))
+        found = set().union(*tests_of_files.values()) if tests_of_files else set()
+        test_execution_file_fps = not_run_yet(found - set(self.all_tests) - set(ran))
         if test_execution_file_fps:
             self.save_test_execution_file_fps(test_execution_file_fps)
-        self.transports.delete_test_executions(
-            self._records_to_forget(
-                {test_name for test_name in stored if file_to_collect(test_name)},
-                tests_of_files,
-            )
-        )
-        self.to_collect.difference_update(tests_of_files)
+        self.record_collected(tests_of_files)
 
-    def _records_to_forget(self, records, offered):
-        """Of the records of files to collect: those of the files that were collected now,
-        and those of versions that the files no longer have."""
-        return [
-            test_name
-            for test_name in records
-            for filename in [file_to_collect(test_name)]
-            if filename in offered
-            or test_name != to_collect_name(filename, self._fsha(filename))
-        ]
-
-    def _fsha(self, filename):
-        module = self.source_tree.get_file(filename)
-        return (module.fs_fsha if module else None) or ""
+    def record_collected(self, filenames):
+        """Record the version of each file that pytest collected now."""
+        records = {}
+        for filename in set(filenames) - self.collected_files:
+            module = self.source_tree.get_file(filename)
+            if not module or not module.blocks:  # gone, or a syntax error
+                continue
+            records[collected_record(filename)] = {
+                "deps": [
+                    {
+                        "filename": filename,
+                        "mtime": module.mtime,
+                        "fsha": module.fs_fsha,
+                        "method_checksums": [module.file_checksum],
+                    }
+                ],
+                "duration": 0.0,
+                "failed": False,
+            }
+        if records:
+            self.save_test_execution_file_fps(records)
+        self.collected_files.update(collected_file(record) for record in records)
+        self.to_collect.difference_update(filenames)
 
     def may_hold_tests(self, filename):
         """Whether pytest looks for tests in the file, as far as its configuration tells."""
@@ -628,20 +645,6 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
             fnmatch(f"/{filename}", f"*/{pattern}")
             for pattern in self.test_file_patterns
         )
-
-    def _remember_to_collect(self, changed, known_to_hold_tests=False):
-        """Record the changed files that may hold tests, before their change is judged:
-        from then on the storage knows the version, and a later run would skip the file."""
-        records = [
-            to_collect_name(filename, self._fsha(filename))
-            for filename in changed
-            if (known_to_hold_tests or self.may_hold_tests(filename))
-            and is_python_file(filename)
-            and self._fsha(filename)
-        ]
-        if records:
-            self.save_test_execution_file_fps(not_run_yet(records))
-        return {home_file(test_name) for test_name in records}
 
     def _tests_to_forget(self, retain, collected, known):
         """The known tests that are neither collected nor stable: they are gone.
@@ -705,7 +708,6 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
             if not self._take_fshas_of_what_was_read(files_fshas, unknown):
                 break
 
-        self.to_collect = self._remember_to_collect(unknown)
         tests = self.db.determine_tests(
             self.exec_id, {filename: files_mhashes[filename] for filename in unknown}
         )
@@ -714,18 +716,15 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
         self.all_files = set(self.db.filenames(self.exec_id))
         self.unstable_test_names = set()
         self.unstable_files = set()
+        outdated = set()  # files whose record of collection is of another version
 
         for fingerprint_miss in affected_tests:
-            filename = file_to_collect(fingerprint_miss)
+            filename = collected_file(fingerprint_miss)
             if filename:
-                # Of an earlier run, which did not get to collect the file. Only the
-                # version on disk matters here.
-                if fingerprint_miss == to_collect_name(filename, self._fsha(filename)):
-                    self.to_collect.add(filename)
+                outdated.add(filename)
                 continue
             self.unstable_test_names.add(fingerprint_miss)
             self.unstable_files.add(fingerprint_miss.split("::", 1)[0])
-        self.unstable_files.update(self.to_collect)
 
         # Everything the selection needs is read here, while a failure of testmon.net still
         # means falling back; a later, lenient read would return "no tests failed".
@@ -733,29 +732,29 @@ class TestmonData:  # pylint: disable=too-many-instance-attributes
         all_tests = {
             test_name: result
             for test_name, result in stored.items()
-            if not file_to_collect(test_name)
+            if not collected_file(test_name)
         }
+        self.collected_files = {
+            collected_file(test_name)
+            for test_name in stored
+            if collected_file(test_name)
+        } - outdated
+        # The files that may hold a test the storage does not know: those with known tests,
+        # and those pytest would collect, unless their version on disk was collected.
+        may_hold_tests = {home_file(test_name) for test_name in all_tests} | {
+            filename for filename in self.all_files if self.may_hold_tests(filename)
+        }
+        self.to_collect = {
+            filename
+            for filename in may_hold_tests - self.collected_files
+            if self.source_tree.get_file(filename)
+        }
+        self.unstable_files.update(self.to_collect)
         self.failed_test_names = {
             test_name for test_name, result in all_tests.items() if result["failed"]
         }
         self.stable_test_names = set(all_tests) - self.unstable_test_names
-        # The changed files that hold tests without being named like test files: known
-        # only now, so their change is already judged when the record is stored.
-        late = self._remember_to_collect(
-            (set(unknown) - self.to_collect)
-            & {home_file(test_name) for test_name in all_tests},
-            known_to_hold_tests=True,
-        )
-        self.to_collect.update(late)
-        self.unstable_files.update(late)
-        # A file that the storage knows only by a record to collect it, of whatever
-        # version, has no test that says it is stable.
-        only_recorded = (
-            {file_to_collect(test_name) for test_name in set(stored) - set(all_tests)}
-            - set(self.files_of_interest)
-            - {home_file(test_name) for test_name in all_tests}
-        )
-        self.stable_files = set(self.all_files) - self.unstable_files - only_recorded
+        self.stable_files = set(self.all_files) - self.unstable_files
 
     def _take_fshas_of_what_was_read(self, files_fshas, filenames):
         """Update files_fshas for the files that changed since git was asked; True if any."""
@@ -874,6 +873,7 @@ class TestmonCollector:
         self._test_name = None
         self._next_test_name = None
         self.batched_test_names = set()
+        self._own_lines = {}
         self.check_stack = []
         self.is_started = False
         self._interrupted_at = None
@@ -939,8 +939,11 @@ class TestmonCollector:
 
         self.start_cov()
 
-    def start_testmon(self, test_name, next_test_name=None):
+    def start_testmon(self, test_name, next_test_name=None, own=None):
+        """own: (file, line) in the body of the test's function, see own_line."""
         self._next_test_name = next_test_name
+        if own:
+            self._own_lines[test_name] = own
 
         self.batched_test_names.add(test_name)
         if self.cov is None:
@@ -1022,6 +1025,9 @@ class TestmonCollector:
         for test_name in self.batched_test_names:
             if home_file(test_name) not in nodes_files_lines.setdefault(test_name, {}):
                 nodes_files_lines[test_name].setdefault(home_file(test_name), {1})
+            own = self._own_lines.pop(test_name, None)
+            if own:
+                nodes_files_lines[test_name].setdefault(own[0], set()).add(own[1])
         return nodes_files_lines, files_lines
 
     def close(self):

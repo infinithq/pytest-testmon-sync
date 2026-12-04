@@ -143,10 +143,31 @@ def import_records(node):
     ]
 
 
-def own_function(test_name):
-    """The name of the test's function in its file: `Class.test` for
-    `file.py::Class::test[param]`."""
-    return test_name.partition("::")[2].split("[", 1)[0].replace("::", ".")
+# Functions that pytest finds in a module or class by their name: adding one changes what
+# the tests next to it do, although none of them executed it before.
+PYTEST_NAMES = frozenset(
+    {
+        "setup_module",
+        "teardown_module",
+        "setup_function",
+        "teardown_function",
+        "setup_class",
+        "teardown_class",
+        "setup_method",
+        "teardown_method",
+        "setUpModule",
+        "tearDownModule",
+    }
+)
+
+
+def _is_fixture(node):
+    """Decorated with pytest.fixture, or with anything else called `fixture`."""
+    for decorator in node.decorator_list:
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        if getattr(target, "attr", getattr(target, "id", None)) == "fixture":
+            return True
+    return False
 
 
 class Module:
@@ -217,12 +238,28 @@ class Module:
         )
         return f"{node.__class__.__name__}({', '.join(fields)})"
 
-    def _name_stays(self, name, named):
-        """Whether a function is found by its name, without a line of code that names it:
-        a method (see `named`), a special method, a hook or a fixture of a conftest.py."""
-        return (
-            named or self._names_stay or (name.startswith("__") and name.endswith("__"))
-        )
+    def _left_in_scope(self, node, named):
+        """What the enclosing code keeps of a function: nothing, unless the function is
+        found by its name, without a line of code that names it. Then "def name": a
+        method (see `named`), a special method, a setup function or hook of pytest,
+        anything in a conftest.py. A fixture also keeps its decorators there, because
+        `autouse` or `scope` change the tests that do not request it."""
+        name = node.name
+        if _is_fixture(node):
+            decorators = ", ".join(
+                ast.dump(decorator, annotate_fields=False)
+                for decorator in node.decorator_list
+            )
+            return f"def {name} {decorators}"
+        if (
+            named
+            or self._names_stay
+            or (name.startswith("__") and name.endswith("__"))
+            or name in PYTEST_NAMES
+            or name.startswith("pytest_")
+        ):
+            return f"def {name}"
+        return ""
 
     def _function_block(self, node, end, scope, named):
         """Cut the function out; its lines are those of its body only.
@@ -242,7 +279,7 @@ class Module:
         self._blocks.append(
             Block(_first_lineno(node.body[0]), end, f"{name}#{count}:{code}", name)
         )
-        return f"def {node.name}" if self._name_stays(node.name, named) else ""
+        return self._left_in_scope(node, named)
 
     def _module_block(self, tree, end):
         code = self.dump_and_block(tree.body, end)
@@ -253,7 +290,17 @@ class Module:
 
     @property
     def checksums(self):
-        return methods_to_checksums([block.checksum for block in self.blocks])
+        """Of each block, and one of the whole file (file_checksum)."""
+        checksums = methods_to_checksums([block.checksum for block in self.blocks])
+        return checksums + [self.file_checksum] if checksums else checksums
+
+    @property
+    def file_checksum(self):
+        """Changes with any block, also when one is only added: no test's fingerprint
+        has it, except the record that pytest collected this version of the file."""
+        return methods_to_checksums(
+            ["file:" + ",".join(str(block.crc) for block in self.blocks)]
+        )[0]
 
     @property
     def blocks(self):
@@ -274,20 +321,18 @@ class Module:
 
     @property
     def blocks_by_line(self):
-        """Blocks in the order of their start, and the indexes of those containing a line
-        and of those with a name.
+        """Blocks in the order of their start, and for each line the indexes of those containing it.
 
         Built once per module: a fingerprint then costs its covered lines, not all blocks
         of the file. Blocks nest only as deep as functions do, so the index stays small.
         """
         if self._blocks_by_line is None:
             blocks = sorted(self.blocks, key=lambda block: block.start)
-            by_line, by_name = {}, {}
+            by_line = {}
             for index, block in enumerate(blocks):
-                by_name.setdefault(block.name, []).append(index)
                 for line in range(block.start, block.end + 1):
                     by_line.setdefault(line, []).append(index)
-            self._blocks_by_line = blocks, by_line, by_name
+            self._blocks_by_line = blocks, by_line
         return self._blocks_by_line
 
     @property
@@ -306,7 +351,7 @@ class Module:
 
     @property
     def method_checksums(self):
-        return methods_to_checksums([block.checksum for block in self.blocks])
+        return self.checksums
 
 
 def read_bytes(filename) -> Optional[bytes]:
@@ -394,19 +439,15 @@ def root_fingerprint(module) -> [int]:
     return [module.blocks[-1].crc]
 
 
-def create_fingerprint_source(source_code, lines, ext="py", function=None):
+def create_fingerprint_source(source_code, lines, ext="py"):
     module = Module(source_code=source_code, ext=ext)
-    return create_fingerprint(module, lines, function)
+    return create_fingerprint(module, lines)
 
 
-def create_fingerprint(module, covered_lines, function=None) -> [int]:
-    """Checksums of the blocks which have a covered line, in the order of their start.
-
-    And of `function`, the test's own, whether it ran or not: its decorators decide
-    that, and they are part of its block.
-    """
-    blocks, by_line, by_name = module.blocks_by_line
-    hit = set(by_name.get(function, ())) if function else set()
+def create_fingerprint(module, covered_lines) -> [int]:
+    """Checksums of the blocks which have a covered line, in the order of their start."""
+    blocks, by_line = module.blocks_by_line
+    hit = set()
     for line in covered_lines:
         hit.update(by_line.get(line, ()))
     return [blocks[index].crc for index in sorted(hit)]
