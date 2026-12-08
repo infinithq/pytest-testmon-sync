@@ -115,16 +115,6 @@ def pytest_addoption(parser):
         help="Don't track subprocesses",
     )
     group.addoption(
-        "--testmon-noimports",
-        action="store_false",
-        dest="testmon_imports",
-        help=(
-            "Don't record imported modules as dependencies of a test. By default a test "
-            "depends on the module-level code of the modules imported by the files it "
-            "executed, also when it executes no line there (constants, class attributes)."
-        ),
-    )
-    group.addoption(
         "--tmnet",
         action="store_true",
         dest="tmnet",
@@ -286,7 +276,6 @@ def register_plugins(config, should_select, should_collect, cov_plugin):
                     str(config.rootpath),
                     testmon_labels=testmon_options(config),
                     cov_plugin=cov_plugin,
-                    track_imports=config.getoption("testmon_imports"),
                     # A worker doesn't compute fingerprints, so it has no parse to share.
                     source_tree=(
                         None

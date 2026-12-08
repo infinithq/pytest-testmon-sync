@@ -913,7 +913,6 @@ class TestmonCollector:
         rootdir,
         testmon_labels=None,
         cov_plugin=None,
-        track_imports=True,
         source_tree=None,
     ):  # TODO remove cov_plugin
         try:
@@ -927,7 +926,7 @@ class TestmonCollector:
         if testmon_labels is None:
             testmon_labels = {"singleprocess"}
         self.rootdir = rootdir
-        self.import_graph = ImportGraph(rootdir, source_tree) if track_imports else None
+        self.import_graph = ImportGraph(rootdir, source_tree)
         self.testmon_labels = testmon_labels
         self.cov: Coverage = None
         self.sub_cov_file = None
@@ -1078,8 +1077,6 @@ class TestmonCollector:
         return nodes_files_lines
 
     def nodes_imports(self, nodes_files_lines):
-        if self.import_graph is None:
-            return {}
         return self.import_graph.nodes_imports(nodes_files_lines)
 
     def forward_lines(self, lines_data):
