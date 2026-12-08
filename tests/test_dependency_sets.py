@@ -1,7 +1,7 @@
 import pytest
 
 from testmon.db import DB, DEPS_ARRAY_TYPE, blob_ints
-from testmon.transports import Transport
+from testmon.stores import CallsStore
 
 SET = [
     {"filename": "types.py", "mtime": 1.0, "fsha": "1", "method_checksums": [11]},
@@ -80,10 +80,29 @@ def test_unused_set_is_removed(db, exec_id):
 
 def test_storage_without_dependency_sets_gets_plain_dependencies(db, exec_id):
     executions = execution("t1")
-    Transport(db, exec_id, stores_dependency_sets=False).insert_test_file_fps(
-        executions, {"digest": SET}
+    store = CallsStore(db, "")
+    store.exec_id = exec_id  # opened; a storage that announced no dependency sets
+    store.report(
+        [{"fact": "results", "tests": executions, "dependency_sets": {"digest": SET}}]
     )
 
     assert executions["t1"]["deps"] == [OWN]
     assert count(db, "dependency_set") == 0
     assert [len(test_deps) for test_deps in deps(db, "test")] == [3]
+
+
+def test_storage_with_dependency_sets_gets_them(db):
+    store = CallsStore(db, "")
+    store.open(("default", "3", ""))
+    store.report(
+        [
+            {
+                "fact": "results",
+                "tests": execution("t1", "t2"),
+                "dependency_sets": {"digest": SET},
+            }
+        ]
+    )
+
+    assert count(db, "dependency_set") == 1
+    assert [len(test_deps) for test_deps in deps(db, "test")] == [1, 1]
